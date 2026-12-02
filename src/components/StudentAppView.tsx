@@ -50,37 +50,113 @@ import { QrCodeSvg } from './QrCodeSvg';
 import { ThemeToggle } from './ThemeToggle';
 
 /**
- * ============================================================================
- * ISOLATED INTERSWITCH IPG PAYMENT HOOK
- * ============================================================================
- * TODO: Replace mock with live window.webpayCheckout (MX153376)
- *
- * Production drop-in example:
- *   window.webpayCheckout({
- *     merchant_code: 'MX153376',
- *     pay_item_id: import.meta.env.VITE_INTERSWITCH_PAY_ITEM_ID,
- *     txn_ref: paymentData.txnRef,
- *     amount: paymentData.amountKobo, // 1000 Kobo = ₦10.00 Live IPG Demo
- *     currency: paymentData.currency, // 566 = NGN
- *     cust_name: paymentData.studentName,
- *     cust_email: paymentData.email,
- *     site_redirect_url: window.location.origin,
- *     onComplete: (response) => resolve({ status: 'success', reference: response.txnref }),
- *     mode: 'TEST',
- *   });
- * ============================================================================
+ * Server-initialized Interswitch IPG checkout. The merchant, pay item and
+ * fare amount are deliberately sourced from the backend and never from the UI.
  */
-function triggerInterswitchIPG(
+declare global {
+  interface Window {
+    webpayCheckout?: (options: {
+      merchant_code: string;
+      pay_item_id: string;
+      txn_ref: string;
+      amount: number;
+      currency: number;
+      cust_name: string;
+      cust_email: string;
+      site_redirect_url: string;
+      mode: 'TEST' | 'LIVE';
+      onComplete: (response: unknown) => void;
+      onClose?: () => void;
+    }) => void;
+  }
+}
+
+async function triggerInterswitchIPG(
   paymentData: InterswitchPaymentData
-): Promise<{ status: 'success'; reference: string }> {
-  // TODO: Replace mock with live window.webpayCheckout (MX153376)
+): Promise<{ status: 'success' | 'failed' | 'cancelled'; reference: string }> {
+  const initializeResponse = await fetch('/api/payments/initialize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      txnRef: paymentData.txnRef,
+      customerName: paymentData.studentName,
+      customerEmail: paymentData.email,
+    }),
+  });
+
+  if (!initializeResponse.ok) {
+    const body = await initializeResponse.json().catch(() => null);
+    throw new Error(body?.error || 'Unable to initialize payment.');
+  }
+
+  const checkout = await initializeResponse.json() as {
+    merchantCode: string;
+    payItemId: string;
+    txnRef: string;
+    amountKobo: number;
+    currency: number;
+    customerName: string;
+    customerEmail: string;
+    mode: 'TEST' | 'LIVE';
+    siteRedirectUrl: string;
+  };
+
+  if (!window.webpayCheckout) {
+    throw new Error('Interswitch checkout could not be loaded. Please refresh and try again.');
+  }
+
   return new Promise((resolve) => {
-    window.setTimeout(() => {
-      resolve({
-        status: 'success',
-        reference: paymentData.txnRef,
-      });
-    }, 650);
+    let settled = false;
+
+    const settle = async (status: 'success' | 'failed' | 'cancelled', callback: unknown) => {
+      if (settled) return;
+      settled = true;
+
+      if (status !== 'success') {
+        resolve({ status, reference: checkout.txnRef });
+        return;
+      }
+
+      try {
+        const verifyResponse = await fetch('/api/payments/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txnRef: checkout.txnRef, callback }),
+        });
+        if (!verifyResponse.ok) {
+          resolve({ status: 'failed', reference: checkout.txnRef });
+          return;
+        }
+        const verified = await verifyResponse.json() as { status?: string; reference?: string };
+        resolve({
+          status: verified.status === 'success' ? 'success' : 'failed',
+          reference: verified.reference || checkout.txnRef,
+        });
+      } catch {
+        resolve({ status: 'failed', reference: checkout.txnRef });
+      }
+    };
+
+    window.webpayCheckout?.({
+      merchant_code: checkout.merchantCode,
+      pay_item_id: checkout.payItemId,
+      txn_ref: checkout.txnRef,
+      amount: checkout.amountKobo,
+      currency: checkout.currency,
+      cust_name: checkout.customerName,
+      cust_email: checkout.customerEmail,
+      site_redirect_url: checkout.siteRedirectUrl,
+      mode: checkout.mode,
+      onComplete: (response: unknown) => {
+        const callback = response as { status?: string; responseCode?: string; txnref?: string };
+        const successful = callback.status?.toLowerCase() === 'success' ||
+          callback.status === 'successful' || callback.responseCode === '00';
+        void settle(successful ? 'success' : 'failed', response);
+      },
+      onClose: () => {
+        void settle('cancelled', { status: 'cancelled' });
+      },
+    });
   });
 }
 
@@ -365,31 +441,40 @@ export function StudentAppView({
       currency: 566,
     };
 
-    const result = await triggerInterswitchIPG(paymentData);
-    setIsProcessingPayment(false);
+    try {
+      const result = await triggerInterswitchIPG(paymentData);
 
-    if (result.status === 'success') {
-      const issuedTicket = onCompleteBooking({
-        routeId: paymentData.routeId,
-        wave: paymentData.wave,
-        travelDate: paymentData.travelDate,
-        studentName: paymentData.studentName,
-        phoneNumber: paymentData.phoneNumber,
-        email: paymentData.email,
-        nextOfKinPhone: paymentData.nextOfKinPhone,
-        busId: paymentData.busId,
-        seatNumber: paymentData.seatNumber,
-        boardingPoint: paymentData.boardingPoint,
-        dropOffPoint: paymentData.dropOffPoint,
-        txnRef: result.reference,
-      });
+      if (result.status === 'success') {
+        const issuedTicket = onCompleteBooking({
+          routeId: paymentData.routeId,
+          wave: paymentData.wave,
+          travelDate: paymentData.travelDate,
+          studentName: paymentData.studentName,
+          phoneNumber: paymentData.phoneNumber,
+          email: paymentData.email,
+          nextOfKinPhone: paymentData.nextOfKinPhone,
+          busId: paymentData.busId,
+          seatNumber: paymentData.seatNumber,
+          boardingPoint: paymentData.boardingPoint,
+          dropOffPoint: paymentData.dropOffPoint,
+          txnRef: result.reference,
+        });
 
-      if (issuedTicket) {
-        onSelectActiveTicket(issuedTicket.txnRef);
-        setPassSavedOffline(false);
-        setStep('ticket');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        if (issuedTicket) {
+          onSelectActiveTicket(issuedTicket.txnRef);
+          setPassSavedOffline(false);
+          setStep('ticket');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      } else if (result.status === 'cancelled') {
+        onNotify('Payment was cancelled. No seat was booked.');
+      } else {
+        onNotify('Payment was not confirmed. Please try again.');
       }
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Unable to start payment.');
+    } finally {
+      setIsProcessingPayment(false);
     }
   };
 
